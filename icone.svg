@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#3a1f5c"/>
+  <rect x="96" y="150" width="320" height="230" rx="34" fill="#6b3fa0"/>
+  <rect x="196" y="112" width="120" height="56" rx="18" fill="#6b3fa0"/>
+  <circle cx="256" cy="262" r="78" fill="#3a1f5c"/>
+  <circle cx="256" cy="262" r="54" fill="#b98ae8"/>
+  <path d="M222 238 L250 268 L238 284 L276 300" fill="none" stroke="#3a1f5c" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="256" y="452" font-family="Arial, Helvetica, sans-serif" font-size="74" font-weight="700" text-anchor="middle" fill="#ffffff">B2E</text>
+</svg>
