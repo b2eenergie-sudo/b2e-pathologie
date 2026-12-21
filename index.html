@@ -214,6 +214,7 @@ details.orig summary { font-size: 13px; color: var(--bleu3); padding: 6px 4px; c
 :root { --bleu: #3a1f5c; --bleu3: #6b3fa0; }
 .haut .pastille { background: #8a4fd0; }
 </style>
+  <style></style>
 </head>
 <body>
   <div id="app"></div>
@@ -10551,6 +10552,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
     tous(log, 'climatisation').forEach(function (v) { R.clim.push(de(v, 'description')); });
     tous(log, 'production_elec_enr').forEach(function (v) { R.enr.push(de(v, 'description')); });
     tous(racine, 'travaux').forEach(function (t) { var d = un(t, 'description_travaux'); if (d) R.travaux.push({ description: d, perf: un(t, 'performance_recommande') }); });
+    R.xml = txt;   // XML ADEME complet : sert au calcul des scénarios
     return R;
   }
 
@@ -10888,264 +10890,17 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
 })(window);
 
 </script>
-<script>/* js/site.js */
-/* B2E Relevé – onglet « Site » : à partir de l'adresse, recherche rapide de la parcelle cadastrale, du document d'urbanisme (PLU, carte
-   communale ou RNU), des servitudes (monuments historiques, sites classés…) et des distances à vol d'oiseau vers l'église la plus proche,
-   les monuments / châteaux et la plage.
-   Sources publiques, sans clé et sans intermédiaire : Géoplateforme IGN (adresses), API Carto IGN (cadastre, Géoportail de l'urbanisme),
-   OpenStreetMap (Overpass). Ce sont des indications à vérifier : rien n'est inventé, ce qui n'est pas trouvé est affiché comme tel. */
-(function (root) {
-  'use strict';
-  var S = {};
-  var SEUIL_EGLISE = 150;
 
-  /* ---------- outils ---------- */
-  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
-  function json(url, opts) {
-    var ctl = root.AbortController ? new AbortController() : null, t = ctl && setTimeout(function () { ctl.abort(); }, 25000);
-    return fetch(url, Object.assign({ signal: ctl && ctl.signal }, opts || {})).then(function (r) {
-      if (t) clearTimeout(t);
-      if (!r.ok) throw new Error('le service a répondu ' + r.status);
-      return r.json();
-    }, function (e) { if (t) clearTimeout(t); throw new Error(e && e.name === 'AbortError' ? 'pas de réponse (délai dépassé)' : 'service injoignable (connexion ?)'); });
-  }
-  function enM(lat0) { var k = Math.PI / 180; return { x: 111320 * Math.cos(lat0 * k), y: 110574 }; }
-  /** distance (m) entre le point et une géométrie : liste d'anneaux [[lon,lat]…] ; 0 si le point est dedans */
-  function distAnneaux(lon, lat, anneaux) {
-    var f = enM(lat), best = Infinity, dedans = false;
-    anneaux.forEach(function (a) {
-      var P = a.map(function (c) { return [(c[0] - lon) * f.x, (c[1] - lat) * f.y]; });
-      if (P.length === 1) { best = Math.min(best, Math.hypot(P[0][0], P[0][1])); return; }
-      var inside = false;
-      for (var i = 0, j = P.length - 1; i < P.length; j = i++) {
-        var A = P[j], B = P[i], dx = B[0] - A[0], dy = B[1] - A[1], L = dx * dx + dy * dy;
-        var t = L ? Math.max(0, Math.min(1, -(A[0] * dx + A[1] * dy) / L)) : 0;
-        best = Math.min(best, Math.hypot(A[0] + t * dx, A[1] + t * dy));
-        if ((A[1] > 0) !== (B[1] > 0) && 0 < A[0] + (0 - A[1]) * dx / (dy || 1e-12)) inside = !inside;
-      }
-      if (inside && P.length > 2) dedans = true;
-    });
-    return dedans ? 0 : best;
-  }
-  function anneauxGeoJSON(g) {
-    if (!g) return [];
-    if (g.type === 'Point') return [[g.coordinates]];
-    if (g.type === 'Polygon') return g.coordinates;
-    if (g.type === 'MultiPolygon') return [].concat.apply([], g.coordinates);
-    if (g.type === 'LineString') return [g.coordinates];
-    if (g.type === 'MultiLineString') return g.coordinates;
-    return [];
-  }
-  function m(d) { return d === 0 ? '0 m (sur place)' : d < 1000 ? Math.round(d) + ' m' : (Math.round(d / 100) / 10).toString().replace('.', ',') + ' km'; }
-  function geomPoint(lon, lat) { return encodeURIComponent(JSON.stringify({ type: 'Point', coordinates: [lon, lat] })); }
-  function geomCarre(lon, lat, r) {
-    var f = enM(lat), dx = r / f.x, dy = r / f.y;
-    return encodeURIComponent(JSON.stringify({ type: 'Polygon', coordinates: [[[lon - dx, lat - dy], [lon + dx, lat - dy], [lon + dx, lat + dy], [lon - dx, lat + dy], [lon - dx, lat - dy]]] }));
-  }
-
-  /* ---------- 1. adresse → coordonnées ---------- */
-  function geocoder(q) {
-    var p = function (url) { return json(url).then(function (j) { var f = (j.features || [])[0]; if (!f) throw new Error('adresse introuvable'); return f; }); };
-    return p('https://data.geopf.fr/geocodage/search?limit=1&q=' + encodeURIComponent(q))
-      .catch(function () { return p('https://api-adresse.data.gouv.fr/search/?limit=1&q=' + encodeURIComponent(q)); })
-      .then(function (f) {
-        var c = f.geometry.coordinates, pr = f.properties || {};
-        return { lon: c[0], lat: c[1], label: pr.label || q, score: pr.score, insee: pr.citycode, commune: pr.city, cp: pr.postcode, type: pr.type };
-      });
-  }
-  function inverse(lon, lat) {
-    return json('https://data.geopf.fr/geocodage/reverse?limit=1&lon=' + lon + '&lat=' + lat).then(function (j) {
-      var f = (j.features || [])[0], pr = (f && f.properties) || {};
-      return { lon: lon, lat: lat, label: pr.label || 'Position GPS', insee: pr.citycode, commune: pr.city, cp: pr.postcode, type: 'gps' };
-    }, function () { return { lon: lon, lat: lat, label: 'Position GPS', type: 'gps' }; });
-  }
-
-  /* ---------- 2. cadastre ---------- */
-  function parcelle(lon, lat) {
-    var lire = function (j) {
-      return (j.features || []).map(function (f) {
-        var p = f.properties || {};
-        return { section: p.section, numero: p.numero, idu: p.idu, contenance: p.contenance, commune: p.nom_com, insee: p.code_insee, prefixe: p.com_abs && p.com_abs !== '000' ? p.com_abs : '', dist: distAnneaux(lon, lat, anneauxGeoJSON(f.geometry)) };
-      }).sort(function (a, b) { return a.dist - b.dist; });
-    };
-    return json('https://apicarto.ign.fr/api/cadastre/parcelle?geom=' + geomPoint(lon, lat)).then(lire).then(function (L) {
-      if (L.length) return { exacte: true, liste: L.slice(0, 1) };
-      // le point de l'adresse tombe souvent sur la rue : parcelles dans un carré de 25 m autour
-      return json('https://apicarto.ign.fr/api/cadastre/parcelle?geom=' + geomCarre(lon, lat, 25)).then(lire).then(function (L2) { return { exacte: false, liste: L2.slice(0, 3) }; });
-    });
-  }
-
-  /* ---------- 3. urbanisme (Géoportail de l'urbanisme) ---------- */
-  var SUP = {
-    AC1: ['Monument historique : abords / périmètre de protection', true], AC2: ['Site inscrit ou classé', true], AC4: ['Site patrimonial remarquable (SPR, ex-ZPPAUP / AVAP)', true],
-    AC3: ['Réserve naturelle', false], PM1: ['Plan de prévention des risques naturels (PPR)', false], PM2: ['Installations classées', false], PM3: ['Plan de prévention des risques technologiques', false],
-    EL9: ['Servitude de passage des piétons sur le littoral', true], EL7: ['Alignement des voies', false], INT1: ['Voisinage d\'un cimetière', false], AS1: ['Protection d\'un captage d\'eau', false],
-    I4: ['Ligne électrique', false], I3: ['Canalisation de gaz', false], T1: ['Voie ferrée', false], T5: ['Dégagement aéronautique', false], T7: ['Dégagement aéronautique (hors zone)', false],
-    PT1: ['Télécommunications (perturbations)', false], PT2: ['Télécommunications (obstacles)', false], A4: ['Cours d\'eau (passage)', false], A7: ['Forêt de protection', false]
-  };
-  var TYPEZ = { U: 'zone urbaine', AUc: 'zone à urbaniser (constructible)', AUs: 'zone à urbaniser (bloquée)', AU: 'zone à urbaniser', A: 'zone agricole', N: 'zone naturelle', Nh: 'zone naturelle habitée', Ah: 'zone agricole habitée' };
-  function gpu(res, lon, lat) { return json('https://apicarto.ign.fr/api/gpu/' + res + '?geom=' + geomPoint(lon, lat)).then(function (j) { return (j.features || []).map(function (f) { return f.properties || {}; }); }); }
-  function urbanisme(lon, lat, insee) {
-    var tout = [
-      insee ? json('https://apicarto.ign.fr/api/gpu/municipality?insee=' + insee).then(function (j) { return ((j.features || [])[0] || {}).properties || null; }) : Promise.resolve(null),
-      gpu('document', lon, lat), gpu('zone-urba', lon, lat), gpu('secteur-cc', lon, lat), gpu('assiette-sup-s', lon, lat), gpu('prescription-surf', lon, lat)
-    ];
-    return Promise.all(tout.map(function (p) { return p.then(function (v) { return { ok: v }; }, function (e) { return { err: e.message }; }); })).then(function (R) {
-      if (R.slice(0, 3).every(function (x) { return x.err; })) throw new Error(R[2].err);
-      var mun = R[0].ok, docs = R[1].ok || [], zones = R[2].ok || [], cc = R[3].ok || [], sup = R[4].ok || [], psc = R[5].ok || [];
-      var u = { rnu: !!(mun && mun.is_rnu), commune: mun && mun.name, documents: [], zones: [], servitudes: [], prescriptions: [], partiel: R.some(function (x) { return x.err; }) };
-      docs.forEach(function (d) { var t = d.du_type || d.typedoc || d.type || ''; if (t && u.documents.indexOf(t) < 0) u.documents.push(t); });
-      zones.forEach(function (z) { u.zones.push({ code: z.libelle || '', nom: z.libelong || '', type: z.typezone || '', lien: z.urlfic || '', date: z.datappro || '' }); });
-      cc.forEach(function (z) { u.zones.push({ code: z.libelle || 'Secteur', nom: z.libelong || ('Carte communale – secteur ' + (z.typesect || '')), type: '', lien: z.urlfic || '' }); if (u.documents.indexOf('CC') < 0) u.documents.push('CC'); });
-      var vus = {};
-      sup.forEach(function (s) {
-        var code = String(s.suptype || s.categorie || s.typesup || '').toUpperCase(), d = SUP[code] || [s.nomsuplitt || s.typeass || 'Servitude', false];
-        var nom = s.nomass || s.nomsuplitt || s.nomgen || '', cle = code + '|' + nom; if (vus[cle]) return; vus[cle] = 1;
-        u.servitudes.push({ code: code, libelle: d[0], abf: d[1], nom: nom });
-      });
-      u.servitudes.sort(function (a, b) { return (b.abf ? 1 : 0) - (a.abf ? 1 : 0); });
-      var vp = {};
-      psc.forEach(function (p) { var l = p.libelle || p.txt || ''; if (l && !vp[l]) { vp[l] = 1; u.prescriptions.push(l); } });
-      return u;
-    });
-  }
-
-  /* ---------- 4. OpenStreetMap : église, monuments, châteaux, plage ---------- */
-  function overpass(lat, lon) {
-    var a = '(around:%R%,' + lat + ',' + lon + ')', r = function (n) { return a.replace('%R%', n); };
-    var q = '[out:json][timeout:25];(' +
-      'nwr' + r(800) + '[amenity=place_of_worship];nwr' + r(800) + '[building~"^(church|chapel|cathedral)$"];' +
-      'nwr' + r(1000) + '[heritage];nwr' + r(1000) + '["ref:mhs"];nwr' + r(1000) + '[historic~"^(castle|manor|fort|city_gate)$"];' +
-      ')->.a;.a out tags geom;(nwr' + r(3000) + '[natural=beach];)->.b;.b out tags center;';
-    var envoi = function (u) { return json(u, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'data=' + encodeURIComponent(q) }); };
-    return envoi('https://overpass-api.de/api/interpreter').catch(function () { return envoi('https://overpass.private.coffee/api/interpreter'); }).then(function (j) {
-      var E = [], MH = [], CH = [], PL = [];
-      (j.elements || []).forEach(function (e) {
-        var t = e.tags || {}, an = [];
-        if (e.type === 'node') an = [[[e.lon, e.lat]]];
-        else if (e.geometry) an = [e.geometry.map(function (p) { return [p.lon, p.lat]; })];
-        else if (e.members) e.members.forEach(function (mb) { if (mb.geometry) an.push(mb.geometry.map(function (p) { return [p.lon, p.lat]; })); });
-        else if (e.center) an = [[[e.center.lon, e.center.lat]]];
-        if (!an.length) return;
-        var d = distAnneaux(lon, lat, an), nom = t.name || '';
-        if (t.natural === 'beach') { PL.push({ nom: nom || 'Plage', d: d }); return; }
-        var culte = t.amenity === 'place_of_worship' || /^(church|chapel|cathedral)$/.test(t.building || '');
-        var mh = !!(t['ref:mhs'] || t['heritage:operator'] === 'mhs' || t.heritage === '2' || t.heritage === '3' || t.heritage);
-        if (culte) E.push({ nom: nom || (t.building === 'chapel' ? 'Chapelle' : 'Église / lieu de culte'), d: d, religion: t.religion || '', mh: mh, type: t.building === 'chapel' || /chapelle/i.test(nom) ? 'chapelle' : 'eglise' });
-        if (mh) MH.push({ nom: nom || 'Monument historique', d: d, statut: /class/i.test(t['mhs:inscription'] || t['heritage:status'] || '') ? 'classé' : /inscr/i.test(t['mhs:inscription'] || t['heritage:status'] || '') ? 'inscrit' : '', culte: culte });
-        if (/^(castle|manor|fort)$/.test(t.historic || '')) CH.push({ nom: nom || (t.historic === 'manor' ? 'Manoir' : 'Château'), d: d, mh: mh });
-      });
-      var tri = function (L) { var vus = {}; return L.sort(function (x, y) { return x.d - y.d; }).filter(function (x) { var k = x.nom + '|' + Math.round(x.d / 30); if (vus[k]) return false; vus[k] = 1; return true; }); };
-      return { eglises: tri(E).filter(function (x) { return !x.religion || x.religion === 'christian'; }).concat(tri(E).filter(function (x) { return x.religion && x.religion !== 'christian'; })), monuments: tri(MH).slice(0, 6), chateaux: tri(CH).slice(0, 4), plages: tri(PL).slice(0, 2) };
-    });
-  }
-
-  /* ---------- recherche complète ---------- */
-  function rechercher(source) {
-    var dep = source.gps ? inverse(source.lon, source.lat) : geocoder(source.adresse);
-    return dep.then(function (pos) {
-      var res = { le: new Date().toISOString(), demande: source.gps ? 'Position GPS' : source.adresse, pos: pos, erreurs: {} };
-      var P = function (cle, p) { return p.then(function (v) { res[cle] = v; }, function (e) { res.erreurs[cle] = e.message || String(e); }); };
-      return Promise.all([
-        P('cadastre', parcelle(pos.lon, pos.lat)),
-        P('urba', urbanisme(pos.lon, pos.lat, pos.insee)),
-        P('osm', overpass(pos.lat, pos.lon))
-      ]).then(function () { return res; });
-    });
-  }
-
-  /* ---------- affichage ---------- */
-  function liens(pos) {
-    var lo = pos.lon.toFixed(6), la = pos.lat.toFixed(6);
-    return '<div class="site-liens">' +
-      '<a target="_blank" rel="noopener" href="https://www.geoportail-urbanisme.gouv.fr/map/#tile=1&lon=' + lo + '&lat=' + la + '&zoom=18">📑 Géoportail de l\'urbanisme</a>' +
-      '<a target="_blank" rel="noopener" href="https://www.geoportail.gouv.fr/carte?c=' + lo + ',' + la + '&z=18&l0=ORTHOIMAGERY.ORTHOPHOTOS::GEOPORTAIL:OGC:WMTS(1)&l1=CADASTRALPARCELS.PARCELLAIRE_EXPRESS::GEOPORTAIL:OGC:WMTS(1)&permalink=yes">🗺 Cadastre (Géoportail)</a>' +
-      '<a target="_blank" rel="noopener" href="https://www.pop.culture.gouv.fr/search/list?base=%5B%22Patrimoine%20architectural%20%28M%C3%A9rim%C3%A9e%29%22%5D&geolocalisation=%7B%22lat%22%3A' + la + '%2C%22lon%22%3A' + lo + '%7D">🏛 Monuments (POP)</a>' +
-      '<a target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=' + la + ',' + lo + '">📍 Plan</a></div>';
-  }
-  function erreur(res, cle, quoi) { return res.erreurs && res.erreurs[cle] ? '<p class="site-err">⚠️ ' + quoi + ' : ' + esc(res.erreurs[cle]) + '. Réessayez avec du réseau, ou vérifiez avec les liens en bas.</p>' : ''; }
-  function verdict(cls, ico, txt, sous) { return '<div class="verdict ' + cls + '"><span class="vi">' + ico + '</span><div><b>' + txt + '</b>' + (sous ? '<small>' + sous + '</small>' : '') + '</div></div>'; }
-
-  S.vue = function (res) {
-    if (!res) return '';
-    var h = '', pos = res.pos || {};
-    h += '<div class="carte"><h2>📍 Adresse trouvée</h2><p class="site-adr">' + esc(pos.label || '') + '</p>' +
-      (pos.type === 'gps' ? '<p class="aide">Recherche faite depuis votre position GPS.</p>' : pos.score !== undefined && pos.score < 0.6 ? '<p class="site-err">⚠️ Adresse peu sûre (correspondance ' + Math.round(pos.score * 100) + ' %) : vérifiez-la, ou lancez la recherche depuis votre position sur place.</p>' : pos.type && pos.type !== 'housenumber' ? '<p class="site-err">⚠️ Pas de numéro de rue trouvé : la position est approximative (rue ou commune). Sur place, utilisez « Ma position ».</p>' : '') + '</div>';
-
-    // Église
-    var o = res.osm;
-    h += '<div class="carte"><h2>⛪ Église la plus proche <span class="n">à vol d\'oiseau</span></h2>';
-    if (o) {
-      var e = o.eglises[0];
-      if (!e) h += verdict('ok', '✅', 'Plus de ' + SEUIL_EGLISE + ' m', 'Aucune église ni chapelle à moins de 800 m.');
-      else h += verdict(e.d < SEUIL_EGLISE ? 'ko' : e.d < SEUIL_EGLISE + 30 ? 'att' : 'ok', e.d < SEUIL_EGLISE ? '⛔' : e.d < SEUIL_EGLISE + 30 ? '⚠️' : '✅',
-          (e.d < SEUIL_EGLISE ? 'Moins de ' : 'Plus de ') + SEUIL_EGLISE + ' m : ' + m(e.d),
-          esc(e.nom) + (e.mh ? ' · monument historique' : '') + (e.d >= SEUIL_EGLISE && e.d < SEUIL_EGLISE + 30 ? ' · limite proche : à vérifier sur plan' : ''));
-      if (o.eglises.length > 1) h += '<ul class="site-l">' + o.eglises.slice(1, 4).map(function (x) { return '<li>' + esc(x.nom) + '<span>' + m(x.d) + '</span></li>'; }).join('') + '</ul>';
-      h += '<p class="aide">Mesuré du point de l\'adresse jusqu\'au mur le plus proche de l\'édifice (OpenStreetMap).</p>';
-    }
-    h += erreur(res, 'osm', 'Recherche OpenStreetMap') + '</div>';
-
-    // Patrimoine : servitudes + OSM
-    var u = res.urba || {}, abf = (u.servitudes || []).filter(function (s) { return s.abf; });
-    h += '<div class="carte"><h2>🏛 Patrimoine protégé</h2>';
-    if (abf.length) h += verdict('ko', '🏛', 'Dans un périmètre protégé : avis de l\'Architecte des Bâtiments de France', abf.map(function (s) { return esc(s.libelle) + (s.nom ? ' – ' + esc(s.nom) : ''); }).join('<br>'));
-    else if (res.urba) h += verdict('ok', '✅', 'Aucune servitude patrimoniale connue sur ce point', 'Monuments historiques (abords), sites classés ou inscrits, SPR : rien dans le Géoportail de l\'urbanisme.');
-    if (o && (o.monuments.length || o.chateaux.length)) {
-      var L = o.monuments.concat(o.chateaux.filter(function (c) { return !o.monuments.some(function (x) { return x.nom === c.nom; }); })).sort(function (a, b) { return a.d - b.d; }).slice(0, 6);
-      h += '<h3 class="site-h3">À proximité (moins de 1 km)</h3><ul class="site-l">' + L.map(function (x) {
-        return '<li class="' + (x.d <= 500 ? 'proche' : '') + '">' + (x.mh || x.statut !== undefined ? '🏛 ' : '🏰 ') + esc(x.nom) + (x.statut ? ' <i>(' + x.statut + ')</i>' : x.mh === false ? ' <i>(château, non protégé connu)</i>' : '') + '<span>' + m(x.d) + '</span></li>';
-      }).join('') + '</ul>' + (L.some(function (x) { return x.d <= 500 && (x.mh || x.statut !== undefined); }) && !abf.length ? '<p class="site-err">⚠️ Monument historique à moins de 500 m : la maison peut être dans ses abords (périmètre de 500 m ou périmètre délimité) même si le Géoportail ne l\'indique pas. À vérifier.</p>' : '');
-    } else if (o) h += '<p class="aide">Aucun monument historique ni château repéré à moins de 1 km (OpenStreetMap).</p>';
-    if (o) h += o.plages.length ? verdict(o.plages[0].d < 500 ? 'att' : 'neutre', '🏖', 'Plage à ' + m(o.plages[0].d), esc(o.plages[0].nom) + (o.plages[0].d < 1000 ? ' · littoral : vérifiez loi Littoral et sites classés' : '')) : '<p class="aide">Pas de plage à moins de 3 km.</p>';
-    h += erreur(res, 'urba', 'Servitudes') + '</div>';
-
-    // Cadastre
-    var c = res.cadastre;
-    h += '<div class="carte"><h2>🗺 Cadastre</h2>';
-    if (c && c.liste.length) {
-      var p0 = c.liste[0];
-      h += '<div class="site-cad"><div><small>Section</small><b>' + esc(p0.section || '?') + '</b></div><div><small>Parcelle n°</small><b>' + esc(String(p0.numero || '?').replace(/^0+/, '')) + '</b></div>' + (p0.contenance ? '<div><small>Surface</small><b>' + Number(p0.contenance).toLocaleString('fr-FR') + ' m²</b></div>' : '') + '</div>' +
-        '<p class="aide">' + esc(p0.commune || '') + (p0.prefixe ? ' · préfixe ' + esc(p0.prefixe) : '') + (p0.idu ? ' · réf. ' + esc(p0.idu) : '') + '</p>';
-      if (!c.exacte) h += '<p class="site-err">⚠️ Le point de l\'adresse tombe hors parcelle (sur la rue ?) : voici la plus proche' + (c.liste.length > 1 ? ', puis : ' + c.liste.slice(1).map(function (x) { return esc(x.section) + ' ' + esc(String(x.numero).replace(/^0+/, '')) + ' (' + m(x.dist) + ')'; }).join(', ') : '') + '. Vérifiez sur le plan.</p>';
-    } else if (c) h += '<p class="site-err">Aucune parcelle trouvée à cet endroit.</p>';
-    h += erreur(res, 'cadastre', 'Cadastre') + '</div>';
-
-    // PLU
-    h += '<div class="carte"><h2>📑 Urbanisme</h2>';
-    if (res.urba) {
-      var doc = (u.documents || []).join(', ');
-      if (u.zones.length) h += '<div class="site-cad"><div><small>Document</small><b>' + esc(doc || 'PLU') + '</b></div><div><small>Zone</small><b>' + esc(u.zones.map(function (z) { return z.code; }).join(' / ')) + '</b></div></div>' +
-        u.zones.map(function (z) { return '<p class="site-zone">' + esc(z.nom || TYPEZ[z.type] || '') + (z.type && TYPEZ[z.type] && z.nom ? ' <i>(' + TYPEZ[z.type] + ')</i>' : '') + (z.lien ? ' · <a target="_blank" rel="noopener" href="' + esc(z.lien) + '">règlement de la zone</a>' : '') + '</p>'; }).join('');
-      else if (u.rnu) h += verdict('neutre', 'ℹ️', 'Pas de PLU : Règlement national d\'urbanisme (RNU)', 'Commune sans document d\'urbanisme ; les règles nationales s\'appliquent.');
-      else if (doc) h += verdict('neutre', 'ℹ️', 'Document : ' + esc(doc), 'Zonage non disponible sur ce point dans le Géoportail.');
-      else h += verdict('neutre', 'ℹ️', 'Aucun PLU publié sur le Géoportail de l\'urbanisme', 'La commune peut avoir un document non numérisé : à vérifier en mairie.');
-      var autres = (u.servitudes || []).filter(function (s) { return !s.abf; });
-      if (u.prescriptions.length || autres.length) h += '<h3 class="site-h3">Restrictions sur ce point</h3><ul class="site-l">' +
-        u.prescriptions.map(function (p) { return '<li>📌 ' + esc(p) + '</li>'; }).join('') +
-        autres.map(function (s) { return '<li>⚖️ ' + esc(s.libelle) + (s.nom ? ' – ' + esc(s.nom) : '') + ' <i>(' + esc(s.code) + ')</i></li>'; }).join('') + '</ul>';
-      else h += '<p class="aide">Aucune prescription ni servitude supplémentaire sur ce point.</p>';
-      if (u.partiel) h += '<p class="site-err">⚠️ Une partie des informations d\'urbanisme n\'a pas répondu : relancez la recherche.</p>';
-    }
-    h += erreur(res, 'urba', 'Géoportail de l\'urbanisme') + '</div>';
-
-    if (pos.lon) h += liens(pos);
-    h += '<p class="aide" style="text-align:center">Indications automatiques à vérifier · recherche du ' + new Date(res.le).toLocaleString('fr-FR') + '<br>Sources : IGN (adresses, cadastre), Géoportail de l\'urbanisme, OpenStreetMap.</p>';
-    return h;
-  };
-
-  S.rechercher = rechercher;
-  S._ = { distAnneaux: distAnneaux, overpass: overpass, urbanisme: urbanisme, parcelle: parcelle, geocoder: geocoder };
-  root.B2E_SITE = S;
-})(window);
-</script>
+  
+  
+  
   <script>
 /* js/releve.js */
 /* B2E Pathologie (édition collègues, construite à partir de B2E Relevé) – site (parcelle, PLU, église, monuments), photos (façades, voisinage, chauffage, pathologies) et DPE, envoyés ensuite à B2E Chiffrage.
    Tout reste dans le téléphone (aucun serveur). */
 (function (root) {
   'use strict';
-  var VERSION = '1.0.0';
+  var VERSION = '1.3.0';
   var RC = root.B2E_RELEVE;
   var etat = { releves: [], ui: {} }, app = document.getElementById('app');
 
@@ -11208,6 +10963,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   function vueAccueil() {
     var h = haut('B2E Pathologie', 'Photos et pathologies des visites') + '<main>' +
       '<button class="gros" data-a="nouveau">＋ Nouveau dossier</button>' +
+      '<label class="gros sec">📂 Ouvrir un dossier reçu (fichier)<input type="file" id="f-dossier" accept=".json,application/json" hidden></label>' +
       '<button class="gros sec" data-a="aller" data-h="#/dpe">📄 Lire un DPE / audit (zip Liciel ou XML)</button>';
     if (!etat.releves.length) h += '<div class="vide">Aucun dossier pour l\'instant.<br>Créez un dossier avec la référence de la visite, prenez les photos (façades, pathologies), puis « Envoyer » pour transmettre le fichier.</div>';
     else {
@@ -11232,9 +10988,10 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   function onglets(r, actif) {
     var n = nbPathoPhotos(r), si = r.site;
     var eg = si && si.osm && si.osm.eglises[0], bad = si ? (eg && eg.d < 150 || (si.urba && si.urba.servitudes.some(function (x) { return x.abf; })) ? ' <span class="badge rouge">!</span>' : ' <span class="badge">✓</span>') : '';
-    return '<nav class="onglets"><button class="' + (actif === 's' ? 'on' : '') + '" data-a="aller" data-h="#/r/' + r.id + '">🗺 Site' + bad + '</button>' +
+    return '<nav class="onglets">' +
       '<button class="' + (actif === 'p' ? 'on' : '') + '" data-a="aller" data-h="#/r/' + r.id + '/patho">📷 Photos' + (n ? ' <span class="badge">' + n + '</span>' : '') + '</button>' +
-      '<button class="' + (actif === 'd' ? 'on' : '') + '" data-a="aller" data-h="#/r/' + r.id + '/dpe">📄 DPE' + (r.dpe ? ' <span class="badge">' + esc(r.dpe.classe || '✓') + '</span>' : '') + '</button></nav>';
+      '<button class="' + (actif === 'd' ? 'on' : '') + '" data-a="aller" data-h="#/r/' + r.id + '/dpe">📄 DPE' + (r.dpe ? ' <span class="badge">' + esc(r.dpe.classe || '✓') + '</span>' : '') + '</button>' +
+      (root.B2E_SCEN_UI ? '<button class="' + (actif === 'sc' ? 'on' : '') + '" data-a="aller" data-h="#/r/' + r.id + '/scen">📈 Scénarios' + (r.scenarios && r.scenarios.scenarios ? ' <span class="badge">' + r.scenarios.scenarios.length + '</span>' : '') + '</button>' : '') + '</nav>';
   }
   /* Onglet Site : parcelle, urbanisme, église, monuments, plage */
   function adresseSite(r) {
@@ -11263,6 +11020,18 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
       .then(function () { etat.ui.siteEnCours = false; if (rel() === r && !/\/(patho|dpe|envoi|trier)/.test(location.hash)) { rendre(); root.scrollTo(0, 0); } });
   }
   /* Onglet DPE du relevé : le DPE ou l'audit du dossier, gardé dans le relevé pour l'avoir sous les yeux sur place */
+  function vueScenarios(r) {
+    var h = haut(r.reference || 'Relevé', r.adresse, '#/') + onglets(r, 'sc') + '<main>';
+    if (!r.dpe) return h + '<div class="carte"><p class="aide">Importez d\'abord le DPE ou l\'audit du dossier (onglet 📄 DPE) : les scénarios se construisent à partir de ses parois et équipements.</p><button class="gros" data-a="aller" data-h="#/r/' + r.id + '/dpe">📄 Aller à l\'onglet DPE</button></div></main>';
+    if (!r.dpe.xml) return h + '<div class="carte"><p class="aide">Ce DPE a été lu sans son XML ADEME (zip Liciel sans fichier XML, ou import d\'une version précédente de l\'appli). Réimportez le zip Liciel complet ou le XML ADEME dans l\'onglet 📄 DPE pour calculer les scénarios.</p><button class="gros" data-a="aller" data-h="#/r/' + r.id + '/dpe">📄 Réimporter le DPE</button></div></main>';
+    return h + '<div id="scen-zone"><div class="vide">Calcul en cours…</div></div></main>';
+  }
+  function monterScenarios(r) {
+    var z = document.getElementById('scen-zone'); if (!z || !root.B2E_SCEN_UI) return;
+    var hh = 0; Array.prototype.forEach.call(document.querySelectorAll('header.haut, nav.onglets'), function (x) { var cs = getComputedStyle(x); if (cs.position === 'sticky' || cs.position === 'fixed') hh = Math.max(hh, x.getBoundingClientRect().bottom); });
+    z.style.setProperty('--s3-top', Math.round(hh) + 'px');
+    setTimeout(function () { root.B2E_SCEN_UI.monter(z, { xml: r.dpe.xml, commentaires: root.B2E_SCEN.commentairesDpe(r.dpe), etat: r.scenarios, enregistrer: function (E) { r.scenarios = E; sauver(r); } }); }, 30);
+  }
   function vueDpeReleve(r) {
     var L = root.B2E_LECTEUR, h = haut(r.reference || 'Relevé', r.adresse, '#/') + onglets(r, 'd') + '<main>';
     var bouton = function (txt, cls) { return '<label class="gros' + (cls || '') + '">' + txt + '<input type="file" id="f-dpe-rel" accept="' + L.ACCEPT + '" hidden></label>'; };
@@ -11313,7 +11082,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
       '<label class="gros sec" style="margin:0">🖼 Photothèque<input type="file" id="f-tri-lib" accept="image/*" multiple hidden></label></div>';
   }
   function vuePathos(r) {
-    var h = haut(r.reference || 'Relevé', r.adresse, '#/') + onglets(r, 'p') + '<main>';
+    var h = haut(r.reference || 'Relevé', r.adresse, '#/', '<button class="ico" data-a="editer" aria-label="Modifier">✎</button>') + onglets(r, 'p') + '<main>';
     var nF = nbIds(r, ZONE_FAC.items.concat(BIEN_SEUL).map(function (x) { return x[0]; }));
     h += '<button class="tuile-fac" data-a="aller" data-h="#/r/' + r.id + '/patho/z/facades"><span class="tf-ico">🏠</span><span class="tf-txt"><b>Façades</b><small>Chaque orientation · environnement voisin · générateur de chauffage</small></span>' + (nF ? '<span class="n">' + nF + '</span>' : '<span class="tf-fl">›</span>') + '</button>';
     h += '<h3 class="zone">⚠️ Pathologies</h3><div class="tuiles-z">';
@@ -11399,7 +11168,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   function vueEnvoi(r) {
     var n = nbPathoPhotos(r);
     return haut('Envoyer le dossier', r.reference, '#/r/' + r.id) + '<main><div class="carte"><p class="aide">Le dossier (photos, notes, DPE, site) part dans <b>un seul fichier</b>. « Partager » puis choisissez Mail, WhatsApp ou WeTransfer pour l\'envoyer à B2E.</p>' +
-      '<div class="info">' + n + ' photo(s)' + (r.dpe ? ', DPE' : '') + (r.site ? ', recherche de site' : '') + '. Référence : <b>' + esc(r.reference || '—') + '</b></div>' +
+      '<div class="info">' + n + ' photo(s)' + (r.dpe ? ', DPE' : '') + '' + '. Référence : <b>' + esc(r.reference || '—') + '</b></div>' +
       '<button class="gros" data-a="partager">📤 Partager le fichier</button><button class="gros sec" data-a="telecharger">💾 Enregistrer dans le téléphone</button>' +
       boutonCopie(r) +
       (r.envoye_le ? '<p class="aide">Déjà envoyé le ' + dateFr(r.envoye_le) + '. Vous pouvez le renvoyer après modification : le nouveau fichier remplace l\'ancien.</p>' : '') + '</div></main>';
@@ -11416,19 +11185,35 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
       else if (x[2] === 'patho' && x[3] === 'z') app.innerHTML = vueZone(r, x[4]);
       else if (x[2] === 'trier') app.innerHTML = vueTri(r);
       else if (x[2] === 'dpe' && root.B2E_LECTEUR) app.innerHTML = vueDpeReleve(r);
+      else if (x[2] === 'scen') { app.innerHTML = vueScenarios(r); monterScenarios(r); }
       else if (x[2] === 'patho' && x[3]) app.innerHTML = vuePatho(r, decodeURIComponent(x[3]));
       else if (x[2] === 'patho') app.innerHTML = vuePathos(r);
-      else app.innerHTML = vueSite(r);
-      if (x[2] === 'patho' || x[2] === 'envoi') preparerPhotos(r);
+      else app.innerHTML = vuePathos(r);
+      if (x[2] !== 'dpe' && x[2] !== 'trier') preparerPhotos(r);
     } else app.innerHTML = vueAccueil();
     if (etat.ui.scroll !== location.hash) { root.scrollTo(0, 0); etat.ui.scroll = location.hash; }
   }
   function rafraichir() { var y = root.scrollY; rendre(); root.scrollTo(0, y); }
 
   /* ---------- Dossier préparé (QR code ou fichier) ---------- */
+  /** Dossier complet reçu d'un confrère (fichier B2E Relevé / B2E Pathologie) : ajouté sur ce téléphone pour le consulter et le compléter */
+  function importerReleve(o) {
+    if (!o || o.format !== RC.FORMAT_RELEVE || !o.id) return false;
+    delete o.totaux; delete o.exporte_le;
+    var ex = etat.releves.filter(function (r) { return r.id === o.id; })[0];
+    if (ex) {
+      if (!confirm('Ce dossier (' + (o.reference || 'sans référence') + ') est déjà sur ce téléphone.\n\nOK = le remplacer par le fichier reçu\nAnnuler = garder les deux')) { o.id = uid('r'); o.reference = (o.reference || '') + ' (reçu)'; }
+      else etat.releves = etat.releves.filter(function (r) { return r !== ex; });
+    }
+    o.recu_le = new Date().toISOString(); o.envoye_le = null;
+    etat.releves.unshift(o); sauver(o, true);
+    toast('Dossier ' + (o.reference || '') + ' ouvert' + (o.auteur ? ' (de ' + o.auteur + ')' : '') + '.'); aller('#/r/' + o.id);
+    return true;
+  }
   function importerDossier(o) {
+    if (o && o.format === RC.FORMAT_RELEVE) { importerReleve(o); return; }
     if (o && o.f === RC.FORMAT_DOSSIER) o = { format: RC.FORMAT_DOSSIER, projet_id: o.id, reference: o.r, nom: o.n, adresse: o.a, postes: o.p, parois: (o.w || []).map(function (w) { return { geste: w[0], nom: w[1] }; }) };
-    if (!o || o.format !== RC.FORMAT_DOSSIER) { toast('Ce n\'est pas un dossier B2E Chiffrage.'); return; }
+    if (!o || o.format !== RC.FORMAT_DOSSIER) { toast('Ce fichier n\'est pas un dossier B2E.'); return; }
     var ex = etat.releves.filter(function (r) { return r.prepare && r.prepare.projet_id && r.prepare.projet_id === o.projet_id; })[0];
     if (ex && confirm('Un relevé existe déjà pour ce dossier sur ce téléphone.\n\nOK = ouvrir le relevé existant\nAnnuler = en commencer un nouveau')) { aller('#/r/' + ex.id); return; }
     var r = nouveau(o.reference || o.nom || '', o.adresse || '');
@@ -11602,7 +11387,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   });
   document.addEventListener('change', function (e) {
     var t = e.target, r = rel();
-    if (t.id === 'f-dossier' && t.files[0]) { var fr = new FileReader(); fr.onload = function () { try { importerDossier(JSON.parse(fr.result)); } catch (er) { toast('Fichier illisible : choisissez le fichier « B2E-Dossier_… » créé par B2E Chiffrage.'); } }; fr.readAsText(t.files[0]); t.value = ''; return; }
+    if (t.id === 'f-dossier' && t.files[0]) { var fr = new FileReader(); fr.onload = function () { try { importerDossier(JSON.parse(fr.result)); } catch (er) { toast('Fichier illisible : choisissez un fichier de dossier B2E (.json).'); } }; fr.readAsText(t.files[0]); t.value = ''; return; }
     if (t.id === 'f-dpe-rel' && t.files[0] && r) {
       var fd = t.files[0]; t.value = ''; etat.ui.dpeErreur = ''; toast('Lecture de ' + fd.name + '…');
       root.B2E_LECTEUR.ouvrir(fd).then(function (res) { r.dpe = res; r.dpe_fichier = fd.name; r.dpe_le = new Date().toISOString(); sauver(r, true); rendre(); root.scrollTo(0, 0); },
@@ -11625,7 +11410,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   });
   root.addEventListener('hashchange', rendre);
 
-  root.B2E_RELEVE_APP = { etat: etat, importerDossier: importerDossier, lireTexteQR: lireTexteQR, fichier: fichier, toutesPhotos: toutesPhotos, version: VERSION };
+  root.B2E_RELEVE_APP = { etat: etat, importerDossier: importerDossier, importerReleve: importerReleve, lireTexteQR: lireTexteQR, fichier: fichier, toutesPhotos: toutesPhotos, version: VERSION };
   ouvrirBase().then(toutLire).then(function (l) { etat.releves = (l || []).filter(function (r) { return r && r.id && r.format === RC.FORMAT_RELEVE; }); rendre(); root.B2E_RELEVE_APP.pret = true; });
   if ('serviceWorker' in navigator && /^https?:/.test(location.protocol) && !/localhost|127\.0\.0\.1/.test(location.hostname)) navigator.serviceWorker.register('sw.js').catch(function () {});
 })(window);
